@@ -32,7 +32,7 @@ class ReturController extends Controller
             ->withQueryString();
         $allProduk = TbProduk::with(["jenis"])->get();
 
-        $paymentLists = PaymentList::select(["name", "description", "photo", "created_by"])->where("created_role", "Manajer")->get();
+        $paymentLists = PaymentList::select(["name", "description", "photo", "created_by"])->where("created_role", "Purchasing")->get();
 
         return view('retur.index', compact('retur', 'paymentLists', 'allProduk'));
     }
@@ -54,8 +54,7 @@ class ReturController extends Controller
 
         try {
             $hasRetur = false;
-            $stokUpdate = [];
-            dd($request->items);
+
             foreach ($request->items as $poId => $products) {
 
                 foreach ($products as $item) {
@@ -76,12 +75,8 @@ class ReturController extends Controller
                         throw new \Exception('Qty retur harus lebih dari 0');
                     }
 
-                    $stokUpdate[] = [
-                        'produk_id' => $item['produk_id'],
-                        'stok_total' => $item['qty_po'] - $item['qty_retur'],
-                    ];
                     Retur::create([
-                        'po_id'         => $request->po_id,
+                        'po_id'         => $poId,
                         'produk_id'     => $item['produk_id'],
                         'qty_retur'     => $item['qty_retur'],
                         'alasan'        => $item['alasan'],
@@ -91,28 +86,12 @@ class ReturController extends Controller
 
                     $hasRetur = true;
                 }
+
                 if ($hasRetur) {
-                    PurchaseOrder::where('po_id', $request->po_id)
-                        ->update(['status_po' => 'Retur']);
+                    PurchaseOrder::where('po_id', $poId)->update(['status_po' => 'Retur']);
+                    $hasRetur = false;
                 }
             }
-
-            $existing = StokGudang::whereIn(
-                'produk_id',
-                collect($stokUpdate)->pluck('produk_id')
-            )->lockForUpdate()->get()->keyBy('produk_id');
-
-            $finalData = collect($stokUpdate)->map(function ($item) use ($existing) {
-                $current = $existing[$item['produk_id']]->stok_total ?? 0;
-                $stokMinimum = $existing[$item['produk_id']]->stok_minimum ?? 0;
-
-                return [
-                    'produk_id' => $item['produk_id'],
-                    'stok_total' => $current + $item['stok_total'],
-                    'stok_minimum' => $stokMinimum,
-                ];
-            })->toArray();
-            StokGudang::upsert($finalData, ['produk_id'], ['stok_total']);
 
             DB::commit();
 
@@ -130,11 +109,15 @@ class ReturController extends Controller
             'jenis_retur' => 'required|in:dana,barang',
         ]);
 
-        $retur = Retur::findOrFail($id);
+        $retur = Retur::with(['purchaseOrder'])->findOrFail($id);
 
         abort_if(auth()->user()->role !== 'Supplier', 403);
         abort_if($retur->status_retur !== 'Menunggu Konfirmasi', 400);
+        $po = $retur->purchaseOrder;
+        $produkPo = $po->detail()->where('produk_id', $retur->produk_id)->first();
+        $allReturs = $po->returs->where('status_retur', 'Menunggu Konfirmasi')->where('retur_id', '!=', $retur->retur_id)->values();
 
+        $qtyMasuk = $produkPo->qty - $retur->qty_retur;
         if ($request->jenis_retur === 'dana') {
             $retur->update([
                 'status_retur' => "Diterima",
@@ -148,6 +131,16 @@ class ReturController extends Controller
                 'catatan' => $request->catatan
             ]);
         }
+
+        if ($allReturs->empty()) {
+            foreach ($po->detail->where('produk_id', '!=', $retur->produk_id)->values() as $val) {
+                $stokGud = StokGudang::where('produk_id', $val->produk_id)->lockForUpdate()->first();
+                $stokGud->increment('stok_total', $val->qty);
+            }
+        }
+
+        $stok = StokGudang::where('produk_id', $retur->produk_id)->lockForUpdate()->first();
+        $stok->increment('stok_total', $qtyMasuk);
 
         return back()->with('success', 'Retur berhasil diterima');
     }
@@ -237,46 +230,46 @@ class ReturController extends Controller
                 throw new \Exception('Detail PO tidak ditemukan');
             }
 
-            $qtyPo    = $poDetail->qty;
-            $qtyRetur = $retur->qty_retur;
+            // $qtyPo    = $poDetail->qty;
+            // $qtyRetur = $retur->qty_retur;
 
-            if ($qtyRetur > $qtyPo) {
-                throw new \Exception('Qty retur melebihi qty PO');
-            }
+            // if ($qtyRetur > $qtyPo) {
+            //     throw new \Exception('Qty retur melebihi qty PO');
+            // }
 
-            /**
-             * 1️⃣ Hitung qty masuk gudang
-             */
-            $qtyMasukGudang = $qtyPo - $qtyRetur;
+            // /**
+            //  * 1️⃣ Hitung qty masuk gudang
+            //  */
+            // $qtyMasukGudang = $qtyPo - $qtyRetur;
 
-            /**
-             * 2️⃣ Tambah stok gudang
-             */
-            $stok = StokGudang::where('produk_id', $retur->produk_id)
-                ->lockForUpdate()
-                ->first();
+            // /**
+            //  * 2️⃣ Tambah stok gudang
+            //  */
+            // $stok = StokGudang::where('produk_id', $retur->produk_id)
+            //     ->lockForUpdate()
+            //     ->first();
 
-            if (!$stok) {
-                throw new \Exception('Stok gudang tidak ditemukan');
-            }
+            // if (!$stok) {
+            //     throw new \Exception('Stok gudang tidak ditemukan');
+            // }
 
-            $stok->increment('stok_total', $qtyMasukGudang);
+            // $stok->increment('stok_total', $qtyMasukGudang);
 
-            /**
-             * 3️⃣ Update qty PO detail
-             */
-            $poDetail->update([
-                'qty' => $qtyMasukGudang
-            ]);
+            // /**
+            //  * 3️⃣ Update qty PO detail
+            //  */
+            // $poDetail->update([
+            //     'qty' => $qtyMasukGudang
+            // ]);
 
-            /**
-             * 4️⃣ Hitung ulang TOTAL PO
-             */
-            $totalPoBaru = $po->detail->sum(function ($item) {
-                return $item->qty * $item->harga;
-            });
+            // /**
+            //  * 4️⃣ Hitung ulang TOTAL PO
+            //  */
+            // $totalPoBaru = $po->detail->sum(function ($item) {
+            //     return $item->qty * $item->harga;
+            // });
 
-            $poUpdate['total_po'] = $totalPoBaru;
+            // $poUpdate['total_po'] = $totalPoBaru;
 
             $retur->update(['status_retur' => 'Dibayar']);
 
@@ -482,15 +475,28 @@ class ReturController extends Controller
             $retur = Retur::with('purchaseOrder')
                 ->lockForUpdate()
                 ->findOrFail($id);
+            $anotherReturs = Retur::where('po_id', $retur->po_id)->whereNot('retur_id', $retur->retur_id)->whereNotIn('status_retur', ['Ditolak', 'Menunggu Konfirmasi', 'Selesai'])->get();
 
             if ($retur->status_retur !== 'Menunggu Konfirmasi') {
                 throw new \Exception('Retur sudah diproses');
+            }
+
+            if ($anotherReturs->count() > 0) {
+                throw new \Exception('Salah Satu Produk Retur sudah diproses');
             }
 
             $retur->update([
                 'status_retur' => 'Ditolak',
                 'catatan' => $request->catatan
             ]);
+
+            Retur::where('po_id', $retur->po_id)
+                ->where('retur_id', '!=', $retur->retur_id)
+                ->whereIn('status_retur', ['Menunggu Konfirmasi'])
+                ->update([
+                    'status_retur' => 'Ditolak',
+                    'catatan' => 'Retur lain dalam 1 PO ditolak, maka retur ini otomatis ditolak'
+                ]);
 
             // PO kembali ke kondisi sebelumnya
             $retur->purchaseOrder->update([

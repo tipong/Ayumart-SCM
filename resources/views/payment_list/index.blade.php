@@ -4,7 +4,7 @@
     <div class="row">
         <div class="col-12 col-md-12 col-lg-12">
             <div class="d-flex justify-content-end mb-3">
-                @if (auth()->user()->role === 'Manajer' || auth()->user()->role === 'Supplier')
+                @if (auth()->user()->role === 'Supplier' || auth()->user()->role === 'Purchasing')
                     <a href="{{ route('paymentlist.form') }}" class="btn btn-primary">
                         Tambah Payment List
                     </a>
